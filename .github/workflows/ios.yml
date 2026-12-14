@@ -1,0 +1,125 @@
+# Builds the Fone3 iOS client into an unsigned .ipa.
+#
+# The repo has no Mac attached to it, so this is the only route from these sources to something a
+# phone can install: a macOS runner generates the Xcode project from `ios/project.yml` (the
+# .xcodeproj is generated, never committed), builds it for a device with signing disabled, and
+# uploads `Payload/Fone3.app` zipped as `Fone3.ipa`.
+#
+# An unsigned .ipa carries no code signature, so it is installed with a sideloading tool that
+# re-signs it locally — Sideloadly or AltStore with a free Apple ID (7-day certificate), or
+# TrollStore where the iOS version allows it. See ios/IOS.md section 1.
+name: ios-build
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "ios/**"
+      - ".github/workflows/ios.yml"
+  pull_request:
+    paths:
+      - "ios/**"
+  workflow_dispatch:
+
+concurrency:
+  group: ios-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+
+      # Pinned, not "latest": a new XcodeGen that changes its output would silently change the
+      # project the build uses, and this repo has no other way to notice.
+      - name: Install XcodeGen
+        run: |
+          curl -sSL -o /tmp/xcodegen.zip \
+            https://github.com/yonaskolb/XcodeGen/releases/download/2.42.0/xcodegen.zip
+          unzip -q /tmp/xcodegen.zip -d /tmp/xcodegen
+          echo "/tmp/xcodegen/xcodegen/bin" >> "$GITHUB_PATH"
+
+      - name: Show toolchain
+        run: |
+          xcodebuild -version
+          xcodegen --version
+          echo "deployment target: $(sed -n 's/^ *iOS: *//p' ios/project.yml)"
+
+      - name: Generate project
+        working-directory: ios
+        run: xcodegen generate --spec project.yml
+
+      # Signing is disabled in project.yml; repeating it here means a spec edit cannot turn this
+      # job into a failing signed build. ARCHS is left alone so the runner picks the right slices.
+      - name: Build
+        working-directory: ios
+        run: |
+          set -o pipefail
+          xcodebuild \
+            -project Fone3.xcodeproj \
+            -scheme Fone3 \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            clean build > xcodebuild.log 2>&1 || { tail -60 xcodebuild.log; exit 1; }
+          tail -5 xcodebuild.log
+
+      # An API newer than the deployment target compiles cleanly and then dies with
+      # "unrecognized selector" on the phone, which is exactly the phone this app is for. The
+      # compiler says so in a warning, so the warning is the gate.
+      - name: Reject APIs above the deployment target
+        working-directory: ios
+        run: |
+          if grep -qE "is only available in iOS (1[6-9]|[2-9][0-9])" xcodebuild.log; then
+            grep -E "is only available in iOS" -A2 xcodebuild.log
+            echo "::error::an API above the iOS 15.0 deployment target is in use"
+            exit 1
+          fi
+          echo "no above-floor API warnings"
+
+      # The floor is asserted from the built bundle, not assumed from the spec: MinimumOSVersion is
+      # what the installer actually enforces.
+      - name: Verify the app targets iOS 15.0
+        working-directory: ios
+        run: |
+          app="build/Build/Products/Release-iphoneos/Fone3.app"
+          test -x "$app/Fone3" || { echo "::error::no executable at $app"; exit 1; }
+          plist="$app/Info.plist"
+          floor=$(/usr/libexec/PlistBuddy -c "Print :MinimumOSVersion" "$plist")
+          bundle=$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$plist")
+          version=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$plist")
+          build=$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$plist")
+          echo "built $bundle $version ($build) iOS>=$floor"
+          test "$floor" = "15.0" || { echo "::error::MinimumOSVersion is $floor, expected 15.0"; exit 1; }
+
+      - name: Package unsigned .ipa
+        working-directory: ios
+        run: |
+          rm -rf Payload Fone3.ipa
+          mkdir Payload
+          cp -R build/Build/Products/Release-iphoneos/Fone3.app Payload/
+          # -y keeps symlinks as links; without it the framework layout inside .app breaks.
+          zip -qry Fone3.ipa Payload
+          ls -l Fone3.ipa
+          echo "IPA_BYTES=$(stat -f%z Fone3.ipa)" >> "$GITHUB_ENV"
+
+      # A build log is only needed when something failed, and it is the only record of *why*.
+      - name: Upload build log
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: xcodebuild-log
+          path: ios/xcodebuild.log
+          retention-days: 7
+
+      - name: Upload .ipa
+        uses: actions/upload-artifact@v4
+        with:
+          name: Fone3-ipa
+          path: ios/Fone3.ipa
+          retention-days: 30

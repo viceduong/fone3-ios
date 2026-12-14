@@ -1,0 +1,7 @@
+Generated mirror — do not edit by hand.
+
+Contents under the mirrored paths are overwritten and the branch is
+force-pushed by tools/mirror-repo.sh from the source repo. Any commit made
+directly here will be discarded on the next mirror.
+
+source: f0n3

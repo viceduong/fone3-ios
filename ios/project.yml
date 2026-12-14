@@ -1,0 +1,71 @@
+# XcodeGen spec for the Fone3 iOS client.
+#
+#   brew install xcodegen && cd ios && xcodegen generate
+#
+# The generated Fone3.xcodeproj is not checked in (.gitignore), so this file is the only
+# source of truth for the target: CI runs `xcodegen generate` and then `xcodebuild`.
+
+name: Fone3
+
+options:
+  bundleIdPrefix: com.f0n3
+  deploymentTarget:
+    iOS: "15.0"
+  createIntermediateGroups: true
+  groupSortPosition: top
+  generateEmptyDirectories: false
+
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    IPHONEOS_DEPLOYMENT_TARGET: "15.0"
+    # Bitcode is dead (Xcode 14+ rejects it) and the deployment target is 15.0, but the
+    # setting is pinned so an older toolchain cannot quietly reintroduce it.
+    ENABLE_BITCODE: NO
+    CLANG_ENABLE_MODULES: YES
+    SWIFT_TREAT_WARNINGS_AS_ERRORS: NO
+    # No Mac, no signing identity, no provisioning profile: the artifact this repo builds is
+    # an unsigned .app/.ipa (see IOS.md). Pin it here so a bare `xcodebuild build` works in CI
+    # instead of failing with "requires a development team".
+    CODE_SIGNING_ALLOWED: NO
+    CODE_SIGNING_REQUIRED: NO
+    CODE_SIGN_IDENTITY: ""
+    DEVELOPMENT_TEAM: ""
+
+targets:
+  Fone3:
+    type: application
+    platform: iOS
+    sources:
+      - path: Sources
+        # Info.plist is read through INFOPLIST_FILE; copying it as a resource would make the
+        # build fail with "multiple commands produce Info.plist".
+        excludes:
+          - "Info.plist"
+    settings:
+      base:
+        PRODUCT_NAME: Fone3
+        PRODUCT_BUNDLE_IDENTIFIER: com.f0n3.Fone3
+        INFOPLIST_FILE: Sources/Info.plist
+        GENERATE_INFOPLIST_FILE: NO
+        MARKETING_VERSION: "1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        TARGETED_DEVICE_FAMILY: "1,2"
+        SUPPORTS_MACCATALYST: NO
+        SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD: NO
+        SWIFT_VERSION: "5.0"
+        ENABLE_BITCODE: NO
+
+schemes:
+  Fone3:
+    build:
+      targets:
+        Fone3: all
+    run:
+      config: Debug
+    profile:
+      config: Release
+    analyze:
+      config: Debug
+    archive:
+      config: Release
