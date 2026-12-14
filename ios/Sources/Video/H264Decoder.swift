@@ -172,7 +172,7 @@ final class H264Decoder {
             let spsPointer = base.assumingMemoryBound(to: UInt8.self)
             let ppsPointer = spsPointer + sps.count
             let sizes = [sps.count, pps.count]
-            var pointers = [spsPointer, ppsPointer]
+            let pointers = [spsPointer, ppsPointer]
             return sizes.withUnsafeBufferPointer { sizeBuffer -> OSStatus in
                 pointers.withUnsafeBufferPointer { pointerBuffer -> OSStatus in
                     guard let sizeBase = sizeBuffer.baseAddress,
@@ -192,11 +192,15 @@ final class H264Decoder {
     }
 
     private static func makeSession(formatDescription: CMVideoFormatDescription) -> VTDecompressionSession? {
-        let decoderSpecification: [String: Any] = [
+        // The app's floor is iOS 15 (the driven phone runs 15.6.1) and this key only exists from
+        // iOS 17, so it has to be optional. Below 17, VideoToolbox already prefers a hardware
+        // decoder for H.264 on its own; the key only makes that preference explicit.
+        var decoderSpecification: [String: Any] = [:]
+        if #available(iOS 17.0, *) {
             // Hardware decode is the whole point; asking without requiring it still allows a
             // software fallback on a device whose encoder produced something unusual.
-            kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder as String: true,
-        ]
+            decoderSpecification[kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder as String] = true
+        }
         let imageBufferAttributes: [String: Any] = [
             kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
             kCVPixelBufferIOSurfacePropertiesKey as String: [String: Any](),
