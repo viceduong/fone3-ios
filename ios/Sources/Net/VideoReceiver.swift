@@ -13,6 +13,9 @@ protocol VideoSignalling: AnyObject {
     func nominateVideo(port: UInt16)
     /// Asks for an IDR. Needed after loss, after a transport switch and after a rotation.
     func requestKeyframe()
+    /// Asks for specific fragments of one frame back, by index. Loss recovery that costs one LAN
+    /// round trip instead of a keyframe.
+    func requestRetransmit(frameId: UInt32, indices: [UInt16])
 }
 
 protocol VideoReceiverDelegate: AnyObject {
@@ -64,6 +67,9 @@ final class VideoReceiver {
         var bytes = 0
         var droppedAccessUnits = 0
         var keyframeRequests = 0
+        var retransmitRequests = 0
+        /// Frames that arrived incomplete, were NACKed, and still made it to the decoder.
+        var recoveredAccessUnits = 0
     }
 
     weak var delegate: VideoReceiverDelegate?
@@ -87,13 +93,56 @@ final class VideoReceiver {
     /// this is still false.
     private var receiving = false
 
-    // Reassembly of the frame currently in flight.
-    private var pendingFrameId: UInt32?
-    private var fragments: [Data?] = []
-    private var receivedFragments = 0
-    private var pendingFlags: VideoDatagram.Flags = []
-    private var pendingBytes = 0
+    // Reassembly: the frame being filled, and one frame stalled for a retransmit.
+    private var pending: PartialFrame?
+    private var stalled: PartialFrame?
+    private var stallTimer: DispatchWorkItem?
     private var lastEmittedFrameId: UInt32?
+
+    /// One frame's fragments while it is being reassembled.
+    private struct PartialFrame {
+        let frameId: UInt32
+        let fragCount: Int
+        var fragments: [Data?]
+        var received = 0
+        var flags: VideoDatagram.Flags = []
+        var bytes = 0
+
+        init(fragment: VideoDatagram) {
+            frameId = fragment.header.frameId
+            fragCount = fragment.header.fragCount
+            fragments = [Data?](repeating: nil, count: fragment.header.fragCount)
+        }
+
+        var isComplete: Bool { received == fragCount }
+
+        /// Indexes not yet received, for a NACK.
+        var missing: [UInt16] {
+            fragments.enumerated().compactMap { $0.element == nil ? UInt16($0.offset) : nil }
+        }
+
+        /// False for a duplicate, an out-of-range index, or a contradicting fragment count.
+        mutating func insert(_ fragment: VideoDatagram) -> Bool {
+            let index = fragment.header.fragIndex
+            guard fragment.header.fragCount == fragCount,
+                  index < fragCount,
+                  fragments[index] == nil else { return false }
+            fragments[index] = fragment.payload
+            received += 1
+            bytes += fragment.payload.count
+            flags.formUnion(fragment.header.flags)
+            return true
+        }
+
+        func assemble() -> Data {
+            var data = Data()
+            data.reserveCapacity(bytes)
+            for slice in fragments {
+                if let slice = slice { data.append(slice) }
+            }
+            return data
+        }
+    }
 
     private var statistics = Statistics()
     private var lastKeyframeRequestNanos: UInt64 = 0
@@ -104,15 +153,27 @@ final class VideoReceiver {
     /// At most one keyframe request per 200 ms: a burst of loss produces one request, not fifty.
     private let keyframeRequestInterval: UInt64 = 200_000_000
 
-    init(host: String, port: UInt16, signalling: VideoSignalling, escalationDelay: TimeInterval = 1.5) {
+    /// How long an incomplete frame is held while its missing fragments are being resent. One LAN
+    /// round trip is under 2 ms; 12 ms covers a Wi-Fi link doing one retry and still gives the
+    /// frame a chance to be shown in the same refresh interval it was encoded for.
+    private let nackGrace: TimeInterval
+
+    /// Mirrors ControlServer.MAX_NACK_INDICES: a count above it is a protocol error on the phone
+    /// and would cost the whole control session, so an over-sized miss list is dropped instead.
+    private let maxNackIndices = 256
+
+    init(host: String, port: UInt16, signalling: VideoSignalling, escalationDelay: TimeInterval = 1.5,
+         nackGrace: TimeInterval = 0.012) {
         self.host = host
         self.port = port
         self.signalling = signalling
         self.escalationDelay = escalationDelay
+        self.nackGrace = nackGrace
     }
 
     deinit {
         escalation?.cancel()
+        stallTimer?.cancel()
         datagrams?.stop()
         stream?.cancel()
     }
@@ -138,7 +199,7 @@ final class VideoReceiver {
             self.stream?.cancel()
             self.stream = nil
             self.streamBytes.removeAll()
-            self.resetReassembly()
+            self.clearReassembly()
             self.update(state: .stopped)
         }
     }
@@ -289,55 +350,102 @@ final class VideoReceiver {
 
         if fragment.header.flags.contains(.aborted) {
             statistics.droppedAccessUnits += 1
-            resetReassembly()
+            clearReassembly()
             requestKeyframe(reason: "frame aborted")
             return
         }
 
-        if let current = pendingFrameId, current != fragment.header.frameId {
-            statistics.droppedAccessUnits += 1
-            resetReassembly()
-            requestKeyframe(reason: "incomplete frame \(current)")
+        // A fragment for the frame already stalled on a retransmit repairs the past; it does not
+        // start the future, even though the stream has moved on to a later frame id.
+        if var waiting = stalled, waiting.frameId == fragment.header.frameId {
+            if waiting.insert(fragment) {
+                if waiting.isComplete {
+                    stallTimer?.cancel()
+                    stallTimer = nil
+                    stalled = nil
+                    // A repair that lands after a later frame was already shown is stale: the
+                    // decoder has moved past it. Count it as lost instead of feeding it late.
+                    if let last = lastEmittedFrameId, waiting.frameId < last {
+                        statistics.droppedAccessUnits += 1
+                    } else {
+                        statistics.recoveredAccessUnits += 1
+                        emit(waiting)
+                    }
+                } else {
+                    stalled = waiting
+                }
+            }
+            return
         }
 
-        if pendingFrameId == nil {
+        if let current = pending, current.frameId != fragment.header.frameId {
+            pending = nil
+            stall(current)
+        }
+
+        if pending == nil {
             if let last = lastEmittedFrameId, fragment.header.frameId != last &+ 1 {
                 // A gap means the sender's fragments were lost; only a keyframe can repair it.
                 requestKeyframe(reason: "frame gap after \(last)")
             }
-            pendingFrameId = fragment.header.frameId
-            fragments = [Data?](repeating: nil, count: fragment.header.fragCount)
-            receivedFragments = 0
-            pendingFlags = fragment.header.flags
-            pendingBytes = 0
+            pending = PartialFrame(fragment: fragment)
         }
 
-        guard fragment.header.fragCount == fragments.count,
-              fragment.header.fragIndex < fragments.count,
-              fragments[fragment.header.fragIndex] == nil else { return }
-
-        fragments[fragment.header.fragIndex] = fragment.payload
-        receivedFragments += 1
-        pendingBytes += fragment.payload.count
-        pendingFlags.formUnion(fragment.header.flags)
-
-        if receivedFragments == fragments.count { emit() }
+        guard var current = pending, current.insert(fragment) else { return }
+        pending = current
+        if current.isComplete {
+            pending = nil
+            emit(current)
+        }
     }
 
-    private func emit() {
-        guard let frameId = pendingFrameId else { return }
-        let keyframe = pendingFlags.contains(.keyframe)
-        let config = pendingFlags.contains(.config)
+    /// Holds an incomplete frame for [nackGrace] and asks for exactly its missing fragments.
+    /// A live mirror only has room for one such frame: a second one means the first is already
+    /// older than the refresh interval it was encoded for, so it is dropped instead.
+    private func stall(_ frame: PartialFrame) {
+        if let previous = stalled {
+            statistics.droppedAccessUnits += 1
+            Log.video.debug("dropping stalled frame \(previous.frameId, privacy: .public)")
+        }
+        stallTimer?.cancel()
+        stallTimer = nil
+        stalled = nil
 
-        var accessUnit = Data()
-        accessUnit.reserveCapacity(pendingBytes)
-        for slice in fragments {
-            if let slice = slice { accessUnit.append(slice) }
+        let missing = frame.missing
+        guard !missing.isEmpty, missing.count <= maxNackIndices else {
+            statistics.droppedAccessUnits += 1
+            requestKeyframe(reason: "incomplete frame \(frame.frameId)")
+            return
         }
 
-        lastEmittedFrameId = frameId
+        stalled = frame
+        statistics.retransmitRequests += 1
+        signalling?.requestRetransmit(frameId: frame.frameId, indices: missing)
+
+        let item = DispatchWorkItem { [weak self] in
+            guard let self = self, self.stalled?.frameId == frame.frameId else { return }
+            self.stalled = nil
+            self.stallTimer = nil
+            self.statistics.droppedAccessUnits += 1
+            self.requestKeyframe(reason: "frame \(frame.frameId) was not repaired")
+        }
+        stallTimer = item
+        queue.asyncAfter(deadline: .now() + nackGrace, execute: item)
+    }
+
+    private func emit(_ frame: PartialFrame) {
+        let keyframe = frame.flags.contains(.keyframe)
+        let config = frame.flags.contains(.config)
+        let accessUnit = frame.assemble()
+
+        // A repaired frame can be emitted after the frame that followed it, so the watermark
+        // only ever moves forward; gap detection must not fire on out-of-order repair.
+        if let last = lastEmittedFrameId {
+            if frame.frameId > last { lastEmittedFrameId = frame.frameId }
+        } else {
+            lastEmittedFrameId = frame.frameId
+        }
         statistics.accessUnits += 1
-        resetReassembly()
 
         guard !accessUnit.isEmpty else { return }
         deliver { [weak self] delegate in
@@ -346,12 +454,11 @@ final class VideoReceiver {
         }
     }
 
-    private func resetReassembly() {
-        pendingFrameId = nil
-        fragments.removeAll()
-        receivedFragments = 0
-        pendingFlags = []
-        pendingBytes = 0
+    private func clearReassembly() {
+        stallTimer?.cancel()
+        stallTimer = nil
+        pending = nil
+        stalled = nil
     }
 
     // MARK: - Feedback

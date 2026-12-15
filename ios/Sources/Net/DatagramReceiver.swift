@@ -23,6 +23,12 @@ final class DatagramReceiver {
 
     private static let addressBytes = socklen_t(MemoryLayout<sockaddr_in>.size)
 
+    /// Darwin's `SO_NET_SERVICE_TYPE` socket option and its `NET_SERVICE_TYPE_VI` value
+    /// (interactive video). The header defines them as macros for C only — Swift does not import
+    /// them, so they are spelled out from `<sys/socket.h>`: BE=0, BK=1, SIG=2, VI=3, VO=4, RV=5.
+    private static let netServiceTypeOption: Int32 = 0x1116
+    private static let netServiceTypeVideo: Int32 = 3
+
     /// Nil when the socket cannot be created or bound (no descriptors, sandbox, exhausted memory).
     init?(queue: DispatchQueue, receiveBufferBytes: Int = 1 << 20) {
         let descriptor = socket(AF_INET, SOCK_DGRAM, 0)
@@ -34,6 +40,11 @@ final class DatagramReceiver {
         // 60 Hz mirror: one scheduler hiccup would then show up as loss.
         var receiveBuffer = Int32(receiveBufferBytes)
         setsockopt(descriptor, SOL_SOCKET, SO_RCVBUF, &receiveBuffer, socklen_t(MemoryLayout<Int32>.size))
+        // Video is interactive: tell the network stack this socket is latency-critical so Wi-Fi
+        // power-save and per-flow queueing treat it like a call rather than like bulk traffic.
+        // Best-effort — a refused option must not stop the socket from being created.
+        var serviceType = Self.netServiceTypeVideo
+        setsockopt(descriptor, SOL_SOCKET, Self.netServiceTypeOption, &serviceType, socklen_t(MemoryLayout<Int32>.size))
 
         var address = sockaddr_in()
         address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)

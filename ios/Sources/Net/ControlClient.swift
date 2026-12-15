@@ -339,7 +339,7 @@ final class ControlClient {
             }
 
         case .auth, .touch, .scroll, .key, .text, .settings, .clipboardGet, .clipboardSet, .ping,
-             .keyframe, .videoTarget:
+             .keyframe, .videoTarget, .nack, .bitrate:
             throw SessionError.protocolViolation("server sent client message 0x\(String(id, radix: 16))")
         }
     }
@@ -430,13 +430,28 @@ final class ControlClient {
     }
 
     /// `SETTINGS` re-requests a quality; the server clamps and answers with a fresh `CONFIG`.
-    func sendSettings(maxWidth: UInt16, maxHeight: UInt16, bitrateKbps: UInt32, maxFps: UInt8) {
+    func sendSettings(
+        maxWidth: UInt16,
+        maxHeight: UInt16,
+        bitrateKbps: UInt32,
+        maxFps: UInt8,
+        codec: Proto.Codec
+    ) {
         let message = Proto.settings(
             maxWidth: maxWidth,
             maxHeight: maxHeight,
             bitrateKbps: bitrateKbps,
-            maxFps: maxFps
+            maxFps: maxFps,
+            codec: codec
         )
+        queue.async { [weak self] in self?.send(message) }
+    }
+
+    /// `BITRATE`: the congestion controller asking the encoder to move its target rate. The phone
+    /// clamps it to the session's own ceiling and applies it without restarting the encoder, so
+    /// this costs no keyframe.
+    func sendBitrate(kbps: UInt32) {
+        let message = Proto.bitrate(kbps: kbps)
         queue.async { [weak self] in self?.send(message) }
     }
 
@@ -452,6 +467,14 @@ final class ControlClient {
 
     func requestKeyframe() {
         let message = Proto.keyframe
+        queue.async { [weak self] in self?.send(message) }
+    }
+
+    /// Asks for specific fragments of one frame back. Sent on the same authenticated channel as
+    /// the keyframe request: the video stream itself has no return path.
+    func requestRetransmit(frameId: UInt32, indices: [UInt16]) {
+        guard !indices.isEmpty else { return }
+        let message = Proto.nack(frameId: frameId, indices: indices)
         queue.async { [weak self] in self?.send(message) }
     }
 

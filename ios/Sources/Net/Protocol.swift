@@ -158,11 +158,11 @@ struct ByteWriter {
 
 // MARK: - Wire protocol
 
-/// F3P v2, client side. `docs/PROTOCOL.md` is normative; the byte order below was checked
+/// F3P v4, client side. `docs/PROTOCOL.md` is normative; the byte order below was checked
 /// against `Proto.kt` and `ControlServer.kt`, which are the shipping peer.
 enum Proto {
 
-    static let version: UInt8 = 2
+    static let version: UInt8 = 4
     static let serviceType = "_fone3._tcp"
     static let controlPort: UInt16 = 27183
     static let videoPort: UInt16 = 27184
@@ -190,6 +190,14 @@ enum Proto {
         case ping = 0x17
         case keyframe = 0x19
         case videoTarget = 0x1A
+        case nack = 0x1B
+        case bitrate = 0x1D
+    }
+
+    /// `Codec` values carried by `SETTINGS` and `CONFIG` (`Proto.CODEC_*`).
+    enum Codec: UInt8 {
+        case h264 = 0
+        case hevc = 1
     }
 
     enum TouchAction: UInt8 {
@@ -262,6 +270,9 @@ enum Proto {
         var maxFps: UInt8
         var bitrateKbps: UInt32
         var capabilities: Capabilities
+        /// The codec the frames actually arriving are encoded with. The phone may have refused
+        /// the request (no HEVC encoder), so this is the answer, not the request.
+        var codec: Codec
 
         init(from reader: inout ByteReader) throws {
             width = try reader.u16()
@@ -270,6 +281,7 @@ enum Proto {
             maxFps = try reader.u8()
             bitrateKbps = try reader.u32()
             capabilities = Capabilities(rawValue: try reader.u32())
+            codec = Codec(rawValue: try reader.u8()) ?? .h264
         }
     }
 
@@ -336,6 +348,9 @@ enum Proto {
         static let touch: UInt32 = 1 << 0
         static let text: UInt32 = 1 << 1
 
+        /// The phone has an HEVC encoder, so a `SETTINGS` asking for HEVC will be honoured.
+        static let hevc: UInt32 = 1 << 2
+
         /// Keys take one bit each, from bit 8 upwards, indexed by `KeyCode`.
         static let keyShift: UInt32 = 8
 
@@ -398,13 +413,30 @@ enum Proto {
         return writer.data
     }
 
-    static func settings(maxWidth: UInt16, maxHeight: UInt16, bitrateKbps: UInt32, maxFps: UInt8) -> Data {
+    static func settings(
+        maxWidth: UInt16,
+        maxHeight: UInt16,
+        bitrateKbps: UInt32,
+        maxFps: UInt8,
+        codec: Codec
+    ) -> Data {
         var writer = ByteWriter()
         writer.u8(Message.settings.rawValue)
         writer.u16(maxWidth)
         writer.u16(maxHeight)
         writer.u32(bitrateKbps)
         writer.u8(maxFps)
+        writer.u8(codec.rawValue)
+        return writer.data
+    }
+
+    /// `BITRATE` (0x1D): the congestion controller asking the encoder to breathe. Applied with
+    /// `MediaCodec.setParameters`, so it costs no keyframe, and clamped by the phone to the
+    /// session's own ceiling and a usability floor.
+    static func bitrate(kbps: UInt32) -> Data {
+        var writer = ByteWriter()
+        writer.u8(Message.bitrate.rawValue)
+        writer.u32(kbps)
         return writer.data
     }
 
@@ -430,6 +462,18 @@ enum Proto {
         writer.u8(Message.videoTarget.rawValue)
         writer.string(host)
         writer.u16(port)
+        return writer.data
+    }
+
+    /// `NACK` (0x1B): "frame `frameId` arrived without these fragments." The phone answers by
+    /// resending exactly those fragments — one LAN round trip instead of a keyframe's encode and
+    /// tens of kilobytes.
+    static func nack(frameId: UInt32, indices: [UInt16]) -> Data {
+        var writer = ByteWriter()
+        writer.u8(Message.nack.rawValue)
+        writer.u32(frameId)
+        writer.u16(UInt16(indices.count))
+        for index in indices { writer.u16(index) }
         return writer.data
     }
 

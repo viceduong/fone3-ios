@@ -5,10 +5,38 @@ import os
 /// One live session: handshake, video, input and the controls drawn on top of the stream.
 ///
 /// The controller is the only place that knows about all four pieces (`ControlClient`,
-/// `VideoReceiver`, `H264Decoder`, `MirrorSurfaceView`), which keeps each of them free of the
+/// `VideoReceiver`, `VideoDecoder`, `MirrorSurfaceView`), which keeps each of them free of the
 /// others: the receiver never talks to the decoder, the decoder never talks to the layer, and the
 /// surface never talks to the socket.
 final class MirrorViewController: UIViewController, ControlClientDelegate, VideoReceiverDelegate {
+
+    /// The video codec to ask the phone for. Persisted, because the same phone is usually driven
+    /// from the same device and re-picking it every session would be noise.
+    private enum CodecChoice: String, CaseIterable {
+        case h264
+        case hevc
+
+        var proto: Proto.Codec { self == .hevc ? .hevc : .h264 }
+
+        var title: String {
+            switch self {
+            case .h264: return "H.264 — every phone"
+            case .hevc: return "HEVC — ~35% less bandwidth"
+            }
+        }
+
+        private static let defaultsKey = "f0n3.preferredCodec"
+
+        static var saved: CodecChoice {
+            guard let raw = UserDefaults.standard.string(forKey: defaultsKey),
+                  let choice = CodecChoice(rawValue: raw) else { return .h264 }
+            return choice
+        }
+
+        func save() {
+            UserDefaults.standard.set(rawValue, forKey: Self.defaultsKey)
+        }
+    }
 
     private enum Quality: Int, CaseIterable {
         case dataSaver
@@ -47,10 +75,22 @@ final class MirrorViewController: UIViewController, ControlClientDelegate, Video
 
     // MARK: Session state
 
-    private let decoder = H264Decoder()
+    private let decoder = VideoDecoder()
     private var control: ControlClient?
     private var receiver: VideoReceiver?
     private var hello: Proto.Hello?
+    /// The last `CONFIG` the phone sent: the envelope a codec switch has to re-send inside.
+    private var lastConfig: Proto.Config?
+    /// What the phone is actually encoding with; nil until a `CONFIG` says.
+    private var serverCodec: Proto.Codec?
+    private var preferredCodec = CodecChoice.saved
+    /// One shot per session: the phone answered with a different codec (no HEVC encoder), so it
+    /// must not be asked again in a loop.
+    private var codecRequestSent = false
+    /// The congestion controller, folded once per second in `refreshStats`.
+    private var bitrate = BitrateController(ceilingKbps: 4000)
+    private var lastDroppedAccessUnits = 0
+    private var lastRetransmitRequests = 0
     /// The PIN the user typed for the attempt in flight; promoted to `pin` once authenticated.
     private var pendingPIN: String?
     private var pin: String?
@@ -129,6 +169,11 @@ final class MirrorViewController: UIViewController, ControlClientDelegate, Video
 
     override var prefersHomeIndicatorAutoHidden: Bool { true }
 
+    /// An edge swipe is how Android goes back, and iOS would otherwise eat the first one as its
+    /// own system gesture. Deferring hands the swipe to the mirror; the usual second swipe from
+    /// the edge still escapes, so the phone is never trapped.
+    override var preferredScreenEdgesDeferringSystemGestures: UIRectEdge { .all }
+
     /// Hardware keys arrive here (and bubble up from the surface while the keyboard is open).
     override var canBecomeFirstResponder: Bool { true }
 
@@ -162,6 +207,12 @@ final class MirrorViewController: UIViewController, ControlClientDelegate, Video
         lastSample = nil
         roundTripMs = nil
         hello = nil
+        lastConfig = nil
+        serverCodec = nil
+        codecRequestSent = false
+        lastDroppedAccessUnits = 0
+        lastRetransmitRequests = 0
+        bitrate.reset()
     }
 
     private func endSession(message: String) {
@@ -264,16 +315,31 @@ final class MirrorViewController: UIViewController, ControlClientDelegate, Video
         applyCapabilities(config.capabilities)
         let size = CGSize(width: CGFloat(config.width), height: CGFloat(config.height))
         serverFrameCostMs = 0
+        lastConfig = config
+        // The phone's ceiling already folds in our quality preset and its own clamping; the
+        // controller only ever moves inside it.
+        bitrate.setCeiling(Int(config.bitrateKbps))
+        let codecChanged = serverCodec != config.codec
+        serverCodec = config.codec
+        decoder.setCodec(config.codec)
         guard size.width > 0, size.height > 0 else { return }
-        // A quality change or a rotation moves the encoder to a new size: the stream has to be
-        // rebuilt from a keyframe, and the touch space moves with it.
+        // A quality change, a rotation or a codec switch moves the stream to a new format: it has
+        // to be rebuilt from a keyframe, and the touch space moves with it.
         let changed = surface.encoderSize != size
         surface.encoderSize = size
-        if changed {
+        if changed || codecChanged {
             decoder.reset()
             surface.flushVideo()
             receiver?.requestKeyframe()
             Log.video.debug("encoder is now \(Int(size.width))x\(Int(size.height))")
+        }
+        // HEVC is opt-in, and the request is derived from the CONFIG that just arrived rather
+        // than from a quality preset: asking at connect would force our preset onto every session,
+        // and a phone with no HEVC encoder answers with H.264 and must not be asked again.
+        if preferredCodec.proto != config.codec,
+           config.capabilities.has(Proto.Capabilities.hevc),
+           !codecRequestSent {
+            requestCodec(preferredCodec, config: config, client: client)
         }
     }
 
@@ -378,12 +444,27 @@ final class MirrorViewController: UIViewController, ControlClientDelegate, Video
         }
         lastSample = (snapshot.accessUnits, snapshot.bytes, now)
 
+        // The controller judges congestion on what happened since the previous tick.
+        let dropped = snapshot.droppedAccessUnits - lastDroppedAccessUnits
+        let retransmits = snapshot.retransmitRequests - lastRetransmitRequests
+        lastDroppedAccessUnits = snapshot.droppedAccessUnits
+        lastRetransmitRequests = snapshot.retransmitRequests
+        if let rate = bitrate.update(BitrateController.Sample(
+            droppedAccessUnits: dropped,
+            retransmitRequests: retransmits,
+            serverFrameCostMs: Int(serverFrameCostMs),
+            roundTripMs: roundTripMs
+        )) {
+            control?.sendBitrate(kbps: UInt32(rate))
+        }
+
         var parts: [String] = []
         if let transport = snapshot.transport {
             parts.append(transport.rawValue.uppercased())
         }
         parts.append(String(format: "%.0f fps", framesPerSecond))
         parts.append(String(format: "%.1f Mbps", megabitsPerSecond))
+        parts.append("\(bitrate.currentKbps) kbps")
         if let roundTrip = roundTripMs {
             parts.append(String(format: "RTT %.0f ms", roundTrip))
         }
@@ -392,6 +473,10 @@ final class MirrorViewController: UIViewController, ControlClientDelegate, Video
         }
         if snapshot.keyframeRequests > 0 {
             parts.append("kf \(snapshot.keyframeRequests)")
+        }
+        if snapshot.retransmitRequests > 0 {
+            // Healed-out-of-requested: how often a NACK actually saved the frame an IDR would have cost.
+            parts.append("nack \(snapshot.recoveredAccessUnits)/\(snapshot.retransmitRequests)")
         }
         statsLabel.text = parts.joined(separator: "  ·  ")
     }
@@ -632,6 +717,8 @@ final class MirrorViewController: UIViewController, ControlClientDelegate, Video
 
     @objc private func tapKey(_ sender: UIButton) {
         guard let code = Proto.KeyCode(rawValue: UInt8(truncatingIfNeeded: sender.tag)) else { return }
+        // A remote button only feels like a button if it clicks.
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
         control?.sendKey(code)
         // Navigating away from a text field on the phone should not leave our keyboard up over
         // a mirrored screen the user is no longer typing into.
@@ -662,6 +749,12 @@ final class MirrorViewController: UIViewController, ControlClientDelegate, Video
         for quality in Quality.allCases {
             sheet.addAction(UIAlertAction(title: "Quality: \(quality.title)", style: .default) { [weak self] _ in
                 self?.applyQuality(quality)
+            })
+        }
+        for codec in CodecChoice.allCases {
+            let mark = codec == preferredCodec ? " ✓" : ""
+            sheet.addAction(UIAlertAction(title: "Codec: \(codec.title)\(mark)", style: .default) { [weak self] _ in
+                self?.applyCodec(codec)
             })
         }
         sheet.addAction(UIAlertAction(title: "Clipboard: pull from phone", style: .default) { [weak self] _ in
@@ -703,9 +796,44 @@ final class MirrorViewController: UIViewController, ControlClientDelegate, Video
             maxWidth: quality.longEdge,
             maxHeight: quality.longEdge,
             bitrateKbps: quality.bitrateKbps,
-            maxFps: 60
+            maxFps: 60,
+            codec: preferredCodec.proto
         )
+        // That SETTINGS carried our codec preference too, so the auto-request in `didReceive
+        // config:` must not fire a second time when the phone answers with H.264.
+        codecRequestSent = true
         showStatus("Requested \(quality.title)", autoHide: true)
+    }
+
+    private func applyCodec(_ choice: CodecChoice) {
+        guard choice != preferredCodec else { return }
+        preferredCodec = choice
+        choice.save()
+        codecRequestSent = false
+        guard let config = lastConfig, let client = control else {
+            showStatus("Codec \(choice == .hevc ? "HEVC" : "H.264") — applied when the session connects", autoHide: true)
+            return
+        }
+        guard choice == .h264 || config.capabilities.has(Proto.Capabilities.hevc) else {
+            showStatus("This phone has no HEVC encoder", autoHide: true)
+            return
+        }
+        requestCodec(choice, config: config, client: client)
+        showStatus("Requested \(choice == .hevc ? "HEVC" : "H.264")", autoHide: true)
+    }
+
+    /// Re-sends `SETTINGS` for a codec, keeping the rest of the session's envelope: the long edge
+    /// the phone is already running at as both caps, plus its bitrate ceiling and frame rate.
+    private func requestCodec(_ choice: CodecChoice, config: Proto.Config, client: ControlClient) {
+        codecRequestSent = true
+        let edge = max(config.width, config.height)
+        client.sendSettings(
+            maxWidth: edge,
+            maxHeight: edge,
+            bitrateKbps: config.bitrateKbps,
+            maxFps: config.maxFps == 0 ? 60 : config.maxFps,
+            codec: choice.proto
+        )
     }
 
     // MARK: - Hardware keys

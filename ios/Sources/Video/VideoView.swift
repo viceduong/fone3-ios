@@ -24,6 +24,16 @@ final class VideoView: UIView {
         layer as! AVSampleBufferDisplayLayer
     }
 
+    // The description of the decoded frame depends only on its pixel format and dimensions, which
+    // never change mid-stream: caching it takes a main-thread allocation off every frame.
+    private struct DescriptionKey: Equatable {
+        let width: Int
+        let height: Int
+        let pixelFormat: OSType
+    }
+    private var descriptionKey: DescriptionKey?
+    private var cachedDescription: CMVideoFormatDescription?
+
     override init(frame: CGRect) {
         super.init(frame: frame)
         configure()
@@ -52,16 +62,7 @@ final class VideoView: UIView {
 
         recoverIfNeeded()
 
-        var formatDescription: CMVideoFormatDescription?
-        let descriptionStatus = CMVideoFormatDescriptionCreateForImageBuffer(
-            allocator: kCFAllocatorDefault,
-            imageBuffer: pixelBuffer,
-            formatDescriptionOut: &formatDescription
-        )
-        guard descriptionStatus == noErr, let description = formatDescription else {
-            Log.video.error("cannot describe the decoded frame: \(Int(descriptionStatus))")
-            return
-        }
+        guard let description = describe(pixelBuffer) else { return }
 
         // A host-clock stamp of "now" is the documented way to say "show this on the next
         // vsync" without a control timebase: the layer drops anything stamped in the past.
@@ -82,6 +83,18 @@ final class VideoView: UIView {
             Log.video.error("cannot wrap the decoded frame: \(Int(sampleStatus))")
             return
         }
+        // Show it as soon as the display can take it rather than waiting for the stamp's vsync
+        // slot: the stamp alone costs up to one refresh of presentation latency.
+        if let attachments = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: true),
+           CFArrayGetCount(attachments) > 0,
+           let raw = CFArrayGetValueAtIndex(attachments, 0) {
+            let dictionary = unsafeBitCast(raw, to: CFMutableDictionary.self)
+            CFDictionarySetValue(
+                dictionary,
+                Unmanaged.passUnretained(kCMSampleAttachmentKey_DisplayImmediately).toOpaque(),
+                Unmanaged.passUnretained(kCFBooleanTrue).toOpaque()
+            )
+        }
 
         displayLayer.enqueue(sample)
 
@@ -89,6 +102,31 @@ final class VideoView: UIView {
             // Enqueueing failed: drop whatever is stuck and start over on the next keyframe.
             recoverIfNeeded(force: true)
         }
+    }
+
+    /// Returns the (cached) description of a decoded frame, building it only when the pixel
+    /// format or the dimensions actually change.
+    private func describe(_ pixelBuffer: CVPixelBuffer) -> CMVideoFormatDescription? {
+        let key = DescriptionKey(
+            width: CVPixelBufferGetWidth(pixelBuffer),
+            height: CVPixelBufferGetHeight(pixelBuffer),
+            pixelFormat: CVPixelBufferGetPixelFormatType(pixelBuffer)
+        )
+        if key == descriptionKey, let cached = cachedDescription { return cached }
+
+        var description: CMVideoFormatDescription?
+        let status = CMVideoFormatDescriptionCreateForImageBuffer(
+            allocator: kCFAllocatorDefault,
+            imageBuffer: pixelBuffer,
+            formatDescriptionOut: &description
+        )
+        guard status == noErr, let description else {
+            Log.video.error("cannot describe the decoded frame: \(Int(status))")
+            return nil
+        }
+        descriptionKey = key
+        cachedDescription = description
+        return description
     }
 
     /// Removes any queued frames so a stale buffer cannot be shown after a stall.

@@ -22,6 +22,11 @@
 	<string>$(CURRENT_PROJECT_VERSION)</string>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
+	<!-- ProMotion iPhones clamp every CADisplayLink and presentation to 60 Hz unless the app
+	     opts in to faster frame durations. Video is encoded at 60 fps; the display layer can
+	     still show a late frame at the next 120 Hz vsync instead of waiting for a 60 Hz slot. -->
+	<key>CADisableMinimumFrameDurationOnPhone</key>
+	<true/>
 	<!-- The local network prompt is unavoidable: both Bonjour browsing and the TCP/UDP
 	     sockets to the phone are local-network access on iOS 14+. -->
 	<key>NSLocalNetworkUsageDescription</key>

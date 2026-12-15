@@ -11,16 +11,17 @@ import UIKit
 ///  * **Raw touches, not gesture recognisers.** A gesture recogniser would add its own
 ///    disambiguation delay and would refuse a third finger; the server wants exactly what the
 ///    digitizer saw.
-///  * **60 Hz coalescing.** `touchesMoved` fires at the display's rate, which is 120 Hz on a
-///    ProMotion phone. Messages are buffered and flushed once per display-link tick, so the wire
-///    rate is bounded at the encoder's frame rate no matter which device is driving.
+///  * **Every touch leaves immediately.** Nothing is buffered for a display-link tick: a
+///    `TOUCH` message is ~40 bytes and `ControlClient` already sends on its own serial queue,
+///    so the old 60 Hz coalescing was a pure 16.7 ms tax on every gesture — the same magnitude
+///    as the whole touch-to-panel budget.
 ///  * **Two coordinate spaces.** The video rect is computed from the decoded buffer size (which
 ///    can be macroblock-padded), but touches are expressed in the *encoder* size announced by
 ///    `CONFIG`. Normalising inside the rect and multiplying into the encoder size keeps the
 ///    mapping exact even when the two differ or a quality change resizes the stream mid-gesture.
 final class MirrorSurfaceView: UIView, UIKeyInput {
 
-    /// Sends one coalesced touch message. Called on the main thread, at most 60 times a second.
+    /// Sends one touch message. Called on the main thread from the touch handlers.
     var onTouch: ((Proto.TouchAction, [Proto.TouchPointer]) -> Void)?
 
     /// Sends literal text typed on the system keyboard.
@@ -55,8 +56,6 @@ final class MirrorSurfaceView: UIView, UIKeyInput {
     private let videoView = VideoView(frame: .zero)
     private var activeTouches: [ObjectIdentifier: Pointer] = [:]
     private var nextPointerId: UInt16 = 1
-    private var pendingAction: Proto.TouchAction?
-    private var displayLink: CADisplayLink?
 
     /// Size of the decoded buffer, used only to compute the aspect-fit rect.
     private var contentSize: CGSize = .zero
@@ -87,10 +86,6 @@ final class MirrorSurfaceView: UIView, UIKeyInput {
         configure()
     }
 
-    deinit {
-        displayLink?.invalidate()
-    }
-
     private func configure() {
         backgroundColor = .black
         isMultipleTouchEnabled = true
@@ -108,14 +103,8 @@ final class MirrorSurfaceView: UIView, UIKeyInput {
 
     override func didMoveToWindow() {
         super.didMoveToWindow()
-        // The display link retains its target; invalidating it when the view leaves the window is
-        // what keeps the controller deallocatable.
-        if window == nil {
-            stopDisplayLink()
-            cancelAllTouches()
-        } else {
-            startDisplayLink()
-        }
+        // A view that leaves the window must not leave fingers down on the other phone.
+        if window == nil { cancelAllTouches() }
     }
 
     // MARK: - Video
@@ -196,7 +185,7 @@ final class MirrorSurfaceView: UIView, UIKeyInput {
             activeTouches[ObjectIdentifier(touch)] = Pointer(id: allocatePointerId(), point: point)
             added = true
         }
-        if added { record(.down) }
+        if added { emit(.down) }
     }
 
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
@@ -211,7 +200,7 @@ final class MirrorSurfaceView: UIView, UIKeyInput {
             activeTouches[key] = pointer
             moved = true
         }
-        if moved { record(.move) }
+        if moved { emit(.move) }
     }
 
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
@@ -219,7 +208,7 @@ final class MirrorSurfaceView: UIView, UIKeyInput {
         for touch in touches where activeTouches.removeValue(forKey: ObjectIdentifier(touch)) != nil {
             removed = true
         }
-        if removed { record(activeTouches.isEmpty ? .up : .move) }
+        if removed { emit(activeTouches.isEmpty ? .up : .move) }
     }
 
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
@@ -227,16 +216,15 @@ final class MirrorSurfaceView: UIView, UIKeyInput {
         for touch in touches where activeTouches.removeValue(forKey: ObjectIdentifier(touch)) != nil {
             removed = true
         }
-        if removed { record(activeTouches.isEmpty ? .up : .move) }
+        if removed { emit(activeTouches.isEmpty ? .up : .move) }
     }
 
     /// Lifts every finger on the server side, e.g. when the app is about to be suspended
-    /// mid-drag. Sent immediately: there will not be another display-link tick.
+    /// mid-drag.
     func cancelAllTouches() {
         guard !activeTouches.isEmpty else { return }
         let pointers = currentPointers()
         activeTouches.removeAll()
-        pendingAction = nil
         onTouch?(.cancel, pointers)
     }
 
@@ -246,52 +234,10 @@ final class MirrorSurfaceView: UIView, UIKeyInput {
         return id
     }
 
-    /// Keeps the strongest action seen since the last flush: a tap that both began and ended
-    /// inside one tick still reaches the server as `UP` (which is harmless), and a drag never
-    /// downgrades a `DOWN` that has not been sent yet.
-    private func record(_ action: Proto.TouchAction) {
-        guard let pending = pendingAction else {
-            pendingAction = action
-            return
-        }
-        if Self.priority(of: action) > Self.priority(of: pending) {
-            pendingAction = action
-        }
-    }
+    // MARK: - Sending
 
-    private static func priority(of action: Proto.TouchAction) -> Int {
-        switch action {
-        case .move: return 0
-        case .down: return 1
-        case .up: return 2
-        case .cancel: return 3
-        }
-    }
-
-    // MARK: - Flushing
-
-    private func startDisplayLink() {
-        guard displayLink == nil else { return }
-        let link = CADisplayLink(target: self, selector: #selector(flushTick))
-        // Pin the rate: ProMotion phones would otherwise triple the message rate for no benefit,
-        // because the encoder emits at most 60 frames per second anyway.
-        link.preferredFramesPerSecond = 60
-        link.add(to: .main, forMode: .common)
-        displayLink = link
-    }
-
-    private func stopDisplayLink() {
-        displayLink?.invalidate()
-        displayLink = nil
-    }
-
-    @objc private func flushTick() {
-        flush()
-    }
-
-    private func flush() {
-        guard let action = pendingAction else { return }
-        pendingAction = nil
+    /// Sends the current pointer table for one action, right now.
+    private func emit(_ action: Proto.TouchAction) {
         switch action {
         case .down, .move:
             let pointers = currentPointers()
