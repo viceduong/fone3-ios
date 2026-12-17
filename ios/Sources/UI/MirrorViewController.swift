@@ -397,7 +397,7 @@ final class MirrorViewController: UIViewController, ControlClientDelegate, Video
     /// an authenticated connection, and the receiver's first act is to nominate.
     private func startReceiverIfNeeded(signalling client: ControlClient) {
         guard receiver == nil, let hello = hello else { return }
-        let receiver = VideoReceiver(host: target.host, port: hello.videoPort, signalling: client)
+        let receiver = VideoReceiver(target: target, port: hello.videoPort, signalling: client)
         receiver.delegate = self
         self.receiver = receiver
         receiver.start()

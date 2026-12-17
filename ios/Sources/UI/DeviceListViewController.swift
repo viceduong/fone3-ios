@@ -1,12 +1,39 @@
 import UIKit
 
 /// The first screen: phones found over Bonjour, plus a typed address for the networks where
-/// multicast is blocked (guest Wi-Fi, most corporate APs, and any hotspot with client isolation).
+/// multicast is blocked (guest Wi-Fi, most corporate APs, and any hotspot with client isolation),
+/// and for a phone that is not on the same network at all and is reached through the relay.
 final class DeviceListViewController: UIViewController, UITableViewDataSource, UITableViewDelegate, DiscoveryDelegate {
 
     private enum Section: Int, CaseIterable {
         case discovered
         case manual
+    }
+
+    private enum ManualRow {
+        /// The address used last, offered again in one tap.
+        case last(ServerTarget)
+        /// The prompt for a new address.
+        case enter
+    }
+
+    /// The last address the user typed, key and all. A relay address carries 32 random characters
+    /// in its path; asking for them again on every launch would make remote access useless, so
+    /// the typed string is kept in the app's own defaults, which nothing else on the phone reads.
+    private static let lastTargetKey = "f0n3.lastTarget"
+
+    private var manualRows: [ManualRow] {
+        var rows: [ManualRow] = []
+        if let text = UserDefaults.standard.string(forKey: Self.lastTargetKey),
+           let target = ServerTarget.parse(text) {
+            rows.append(.last(target))
+        }
+        rows.append(.enter)
+        return rows
+    }
+
+    private func remember(_ text: String) {
+        UserDefaults.standard.set(text.trimmingCharacters(in: .whitespacesAndNewlines), forKey: Self.lastTargetKey)
     }
 
     private let tableView = UITableView(frame: .zero, style: .insetGrouped)
@@ -75,11 +102,12 @@ final class DeviceListViewController: UIViewController, UITableViewDataSource, U
     private func promptForAddress() {
         let alert = UIAlertController(
             title: "Connect to address",
-            message: "Enter the Android phone's IP address, optionally with a port.",
+            message: "Enter the Android phone's IP address, optionally with a port, or the relay"
+                + " address as host/key.",
             preferredStyle: .alert
         )
         alert.addTextField { field in
-            field.placeholder = "192.168.1.24:27183"
+            field.placeholder = "192.168.1.24:27183  or  fone.2031.lol/<key>"
             field.keyboardType = .numbersAndPunctuation
             field.autocapitalizationType = .none
             field.autocorrectionType = .no
@@ -92,6 +120,7 @@ final class DeviceListViewController: UIViewController, UITableViewDataSource, U
                 self?.reportInvalidAddress(text)
                 return
             }
+            self?.remember(text)
             self?.openMirror(target: target, name: target.host)
         })
         present(alert, animated: true)
@@ -101,7 +130,7 @@ final class DeviceListViewController: UIViewController, UITableViewDataSource, U
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         let message = trimmed.isEmpty
             ? "Nothing was entered. Use something like 192.168.1.24 or 192.168.1.24:27183."
-            : "“\(trimmed)” is not an address. Use host, host:port or \"host port\"."
+            : "“\(trimmed)” is not an address. Use host, host:port, \"host port\" or host/key for the relay."
         let alert = UIAlertController(title: "Cannot read that address", message: message, preferredStyle: .alert)
         alert.addAction(UIAlertAction(title: "OK", style: .default))
         present(alert, animated: true)
@@ -138,7 +167,7 @@ final class DeviceListViewController: UIViewController, UITableViewDataSource, U
             // header with nothing under it.
             return devices.isEmpty ? 1 : devices.count
         case .manual:
-            return 1
+            return manualRows.count
         case .none:
             return 0
         }
@@ -147,7 +176,7 @@ final class DeviceListViewController: UIViewController, UITableViewDataSource, U
     func tableView(_ tableView: UITableView, titleForHeaderInSection section: Int) -> String? {
         switch Section(rawValue: section) {
         case .discovered: return "Phones"
-        case .manual: return "Manual"
+        case .manual: return "Address"
         case .none: return nil
         }
     }
@@ -156,6 +185,9 @@ final class DeviceListViewController: UIViewController, UITableViewDataSource, U
         guard Section(rawValue: section) == .discovered else { return nil }
         return "Both phones must be on the same Wi-Fi network. The Android app shows a 6-digit PIN "
             + "when you connect; nothing is sent off the network."
+            + "\n\nFor a phone on another network, enter the relay address "
+            + "(for example fone.2031.lol/<key>) under Address. Traffic then goes through the "
+            + "relay, not directly to the phone."
     }
 
     func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
@@ -189,8 +221,15 @@ final class DeviceListViewController: UIViewController, UITableViewDataSource, U
             cell.selectionStyle = .default
 
         case .manual:
-            cell.textLabel?.text = "Enter address…"
-            cell.textLabel?.textColor = .link
+            switch manualRows[indexPath.row] {
+            case .last(let target):
+                cell.textLabel?.text = target.label
+                cell.textLabel?.textColor = .label
+                cell.detailTextLabel?.text = "Last address"
+            case .enter:
+                cell.textLabel?.text = "Enter address…"
+                cell.textLabel?.textColor = .link
+            }
             cell.accessoryType = .disclosureIndicator
             cell.selectionStyle = .default
 
@@ -212,7 +251,12 @@ final class DeviceListViewController: UIViewController, UITableViewDataSource, U
             let device = devices[indexPath.row]
             openMirror(target: ServerTarget(host: device.host, port: device.port), name: device.name)
         case .manual:
-            promptForAddress()
+            switch manualRows[indexPath.row] {
+            case .last(let target):
+                openMirror(target: target, name: target.host)
+            case .enter:
+                promptForAddress()
+            }
         case .none:
             break
         }

@@ -220,14 +220,66 @@ final class Discovery {
 
 /// Where to connect when Bonjour is unavailable or the user prefers an IP.
 struct ServerTarget: Equatable {
+
+    /// How the phone is reached.
+    enum Kind: Equatable {
+        /// Straight to the phone's own address, on the network the iPhone is on.
+        case direct
+        /// Through the F3P relay (relay/fone_relay.py behind fone.2031.lol). The key rides in the
+        /// WebSocket path and is the only thing standing between the tunnel and the phone's
+        /// video port, so it is never shown in the UI.
+        case relay(key: String)
+    }
+
     let host: String
     let port: UInt16
+    let kind: Kind
 
-    var label: String { "\(host):\(port)" }
+    init(host: String, port: UInt16, kind: Kind = .direct) {
+        self.host = host
+        self.port = port
+        self.kind = kind
+    }
 
-    /// Accepts "10.0.0.5", " 10.0.0.5:27183 " and "10.0.0.5 27183". IPv6 literals are not
+    var isRelay: Bool {
+        if case .relay = kind { return true }
+        return false
+    }
+
+    var label: String {
+        switch kind {
+        case .direct: return "\(host):\(port)"
+        case .relay: return "\(host) (relay)"
+        }
+    }
+
+    /// Accepts "10.0.0.5", " 10.0.0.5:27183 ", "10.0.0.5 27183" and, for a phone that is not on
+    /// this network, "fone.2031.lol/<key>" (port 443 unless one is given). IPv6 literals are not
     /// supported: the port separator would be ambiguous and Android's advertiser is IPv4 anyway.
     static func parse(_ text: String, defaultPort: UInt16 = Proto.controlPort) -> ServerTarget? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+
+        // "host/<key>": the relay's address form. The key is URL-safe base64 from the relay's
+        // key file, and anything else in that position is refused rather than escaped, so a
+        // pasted URL or a trailing slash cannot become part of the path.
+        if let slash = trimmed.lastIndex(of: "/") {
+            let authority = String(trimmed[trimmed.startIndex ..< slash])
+            let key = String(trimmed[trimmed.index(after: slash)...])
+            guard !authority.contains("/"), !authority.contains("://"),
+                  isRelayKey(key),
+                  let endpoint = parseHostPort(authority, defaultPort: relayPort) else { return nil }
+            return ServerTarget(host: endpoint.host, port: endpoint.port, kind: .relay(key: key))
+        }
+
+        guard let endpoint = parseHostPort(trimmed, defaultPort: defaultPort) else { return nil }
+        return ServerTarget(host: endpoint.host, port: endpoint.port)
+    }
+
+    /// The relay is reached over HTTPS, so its default port is the one Cloudflare answers on.
+    private static let relayPort: UInt16 = 443
+
+    private static func parseHostPort(_ text: String, defaultPort: UInt16) -> (host: String, port: UInt16)? {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
 
@@ -236,9 +288,19 @@ struct ServerTarget: Equatable {
         guard let hostPart = parts.first, !hostPart.isEmpty else { return nil }
 
         var port = defaultPort
-        if parts.count > 1, let parsed = UInt16(parts[1]), parsed > 0 {
+        if parts.count > 1 {
+            // A port that is present but unreadable is a typo, not a reason to fall back to the
+            // default: "10.0.0.5:27183x" must not quietly dial 27183.
+            guard let parsed = UInt16(parts[1]), parsed > 0 else { return nil }
             port = parsed
         }
-        return ServerTarget(host: String(hostPart), port: port)
+        return (String(hostPart), port)
+    }
+
+    private static func isRelayKey(_ key: String) -> Bool {
+        guard key.count >= 16 else { return false }
+        return key.allSatisfy { character in
+            character.isASCII && (character.isLetter || character.isNumber || character == "-" || character == "_")
+        }
     }
 }

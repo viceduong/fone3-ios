@@ -84,7 +84,7 @@ final class ControlClient {
     private let identity: ClientIdentity
     private let queue = DispatchQueue(label: "com.f0n3.control")
 
-    private var connection: NWConnection?
+    private var link: ByteLink?
     private var buffer = Data()
     private var phase: Phase = .idle
     private var hello: Proto.Hello?
@@ -105,7 +105,7 @@ final class ControlClient {
     deinit {
         handshakeTimeout?.cancel()
         pingTimer?.cancel()
-        connection?.cancel()
+        link?.cancel()
     }
 
     // MARK: - Lifecycle
@@ -128,30 +128,23 @@ final class ControlClient {
     }
 
     private func open() {
-        guard let port = NWEndpoint.Port(rawValue: target.port) else {
+        // On a direct target this dials `target.port`; on a relay target the port is the relay's
+        // (443) and the route to the phone is the relay's business.
+        guard let link = target.makeLink(
+            route: .control,
+            port: target.port,
+            queue: queue,
+            serviceClass: .responsiveData,
+            connectionTimeout: 10,
+            keepalive: true,
+            maxReceiveLength: 16 * 1024
+        ) else {
             fail("invalid port \(target.port)")
             return
         }
-
-        let tcp = NWProtocolTCP.Options()
-        // Input messages are tiny and latency-critical, so Nagle has to go.
-        tcp.noDelay = true
-        tcp.connectionTimeout = 10
-        // The server pushes STATS once a second; a keepalive catches a phone that vanished
-        // without sending a FIN (Wi-Fi drop, hotspot teardown).
-        tcp.enableKeepalive = true
-        tcp.keepaliveIdle = 10
-
-        let parameters = NWParameters(tls: nil, tcp: tcp)
-        parameters.serviceClass = .responsiveData
-
-        let connection = NWConnection(host: NWEndpoint.Host(target.host), port: port, using: parameters)
-        self.connection = connection
-        connection.stateUpdateHandler = { [weak self] state in
-            // Delivered on `queue` because that is the queue the connection was started on.
-            self?.handle(connectionState: state)
-        }
-        connection.start(queue: queue)
+        self.link = link
+        link.delegate = self
+        link.start()
 
         let timeout = DispatchWorkItem { [weak self] in
             guard let self = self, self.phase != .streaming, self.phase != .closed else { return }
@@ -161,36 +154,16 @@ final class ControlClient {
         queue.asyncAfter(deadline: .now() + handshakeDeadline, execute: timeout)
     }
 
-    private func handle(connectionState state: NWConnection.State) {
-        switch state {
-        case .setup:
-            break
-        case .waiting:
-            // No route yet (wrong network, AP roaming). Network.framework retries on its own;
-            // the handshake deadline decides when to give up.
-            publish(.connecting)
-        case .preparing:
-            publish(.connecting)
-        case .ready:
-            phase = .awaitingHello
-            publish(.handshaking)
-            receive()
-        case .failed(let error):
-            fail("connection failed: \(error.localizedDescription)")
-        case .cancelled:
-            if phase != .closed { fail("connection cancelled") }
-        @unknown default:
-            break
-        }
-    }
-
     private func teardown() {
         handshakeTimeout?.cancel()
         handshakeTimeout = nil
         pingTimer?.cancel()
         pingTimer = nil
-        connection?.cancel()
-        connection = nil
+        // Delegate first: `cancel()` is reported as no event, but a link that is already mid
+        // teardown must not be able to reach this object afterwards.
+        link?.delegate = nil
+        link?.cancel()
+        link = nil
         buffer.removeAll()
         hello = nil
     }
@@ -204,26 +177,6 @@ final class ControlClient {
     }
 
     // MARK: - Receiving
-
-    private func receive() {
-        guard let connection = connection else { return }
-        connection.receive(minimumIncompleteLength: 1, maximumLength: 16 * 1024) { [weak self] data, _, isComplete, error in
-            guard let self = self else { return }
-            if let data = data, !data.isEmpty {
-                self.buffer.append(data)
-                guard self.drain() else { return }
-            }
-            if let error = error {
-                self.fail("receive failed: \(error.localizedDescription)")
-                return
-            }
-            if isComplete {
-                self.fail("server closed the connection")
-                return
-            }
-            self.receive()
-        }
-    }
 
     /// Parses as many whole messages as the buffer holds. F3P control messages carry no length
     /// prefix, so a partial message is diagnosed by `WireError.truncated` and retried once more
@@ -406,12 +359,8 @@ final class ControlClient {
     // MARK: - Sending
 
     private func send(_ data: Data) {
-        guard let connection = connection, phase != .closed else { return }
-        connection.send(content: data, completion: .contentProcessed { error in
-            if let error = error {
-                Log.net.error("send failed: \(error.localizedDescription, privacy: .public)")
-            }
-        })
+        guard let link = link, phase != .closed else { return }
+        link.send(data)
     }
 
     func sendTouch(action: Proto.TouchAction, pointers: [Proto.TouchPointer]) {
@@ -502,6 +451,32 @@ final class ControlClient {
             guard let self = self else { return }
             delegate.controlClient(self, didChange: state)
         }
+    }
+}
+
+// MARK: - Byte link
+
+/// The link reports on `queue`, the same serial queue the session state lives on, so no hop is
+/// needed and no message can overtake another.
+extension ControlClient: ByteLinkDelegate {
+
+    func link(_ link: ByteLink, didChange state: LinkState) {
+        switch state {
+        case .connecting:
+            publish(.connecting)
+        case .ready:
+            phase = .awaitingHello
+            publish(.handshaking)
+        case .closed:
+            fail("server closed the connection")
+        case .failed(let reason):
+            fail("connection failed: \(reason)")
+        }
+    }
+
+    func link(_ link: ByteLink, didReceive data: Data) {
+        buffer.append(data)
+        _ = drain()
     }
 }
 

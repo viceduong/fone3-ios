@@ -30,18 +30,23 @@ extension VideoReceiverDelegate {
     func videoReceiver(_ receiver: VideoReceiver, didChange state: VideoReceiver.State) {}
 }
 
-/// The video half of a session: H.264 access units, reassembled from ≤1200-byte fragments.
+/// The video half of a session: H.264 or HEVC access units, reassembled from ≤1200-byte
+/// fragments.
 ///
-/// The framing is identical on UDP and TCP, so there is exactly one reassembler and one parser;
-/// only the transport differs, and the transport is chosen by what the network allows rather than
-/// by the user:
+/// The framing is identical on every transport, so there is exactly one reassembler and one
+/// parser; only the transport differs, and the transport is chosen by the target rather than by
+/// the user:
 ///
-///  * **UDP first** — a mirror is latency-critical and TCP head-of-line blocking turns one lost
-///    packet into a visible stall of a whole retransmit timer. The port is announced with
-///    `VIDEO_TARGET` on the authenticated control channel; no datagram is ever sent from this side.
+///  * **UDP first** — a mirror over the LAN is latency-critical and TCP head-of-line blocking
+///    turns one lost packet into a visible stall of a whole retransmit timer. The port is
+///    announced with `VIDEO_TARGET` on the authenticated control channel; no datagram is ever
+///    sent from this side.
 ///  * **TCP after 1.5 s of silence** — USB (where the phone has no route back to the host), and
 ///    networks that drop UDP. The receiver connects to the same port and the phone pushes frames
 ///    down the accepted socket.
+///  * **The relay** — a WebSocket to `/f3p/<key>/video` behind an HTTPS tunnel. There is no UDP
+///    to try (the phone only accepts datagrams from the address of its control peer, and that is
+///    the relay) and no `VIDEO_TARGET` to send, so the stream starts on this transport at once.
 ///
 /// A frame is never waited on. An incomplete frame is dropped the moment `frameId` advances and a
 /// keyframe is requested, because a late frame is worthless to a live mirror.
@@ -50,6 +55,7 @@ final class VideoReceiver {
     enum Transport: String {
         case udp
         case tcp
+        case relay
     }
 
     enum State: Equatable {
@@ -77,7 +83,7 @@ final class VideoReceiver {
     /// Weak: the control client owns the session, the session owns the receiver.
     private weak var signalling: VideoSignalling?
 
-    private let host: String
+    private let target: ServerTarget
     private let port: UInt16
     private let queue = DispatchQueue(label: "com.f0n3.video")
 
@@ -85,7 +91,7 @@ final class VideoReceiver {
     private var state: State = .stopped
 
     private var datagrams: DatagramReceiver?
-    private var stream: NWConnection?
+    private var stream: ByteLink?
     private var streamBytes = ByteQueue()
     private var escalation: DispatchWorkItem?
 
@@ -162,9 +168,11 @@ final class VideoReceiver {
     /// and would cost the whole control session, so an over-sized miss list is dropped instead.
     private let maxNackIndices = 256
 
-    init(host: String, port: UInt16, signalling: VideoSignalling, escalationDelay: TimeInterval = 1.5,
+    /// `port` is the phone's video port from `HELLO`; a relay target ignores it, because the
+    /// relay already knows which local port to open.
+    init(target: ServerTarget, port: UInt16, signalling: VideoSignalling, escalationDelay: TimeInterval = 1.5,
          nackGrace: TimeInterval = 0.012) {
-        self.host = host
+        self.target = target
         self.port = port
         self.signalling = signalling
         self.escalationDelay = escalationDelay
@@ -184,7 +192,13 @@ final class VideoReceiver {
         queue.async { [weak self] in
             guard let self = self, !self.started else { return }
             self.started = true
-            self.openDatagrams()
+            if self.target.isRelay {
+                // No UDP on this path, and nothing to nominate: open the tunnel route straight
+                // away instead of waiting out the 1.5 s escalation.
+                self.openStream()
+            } else {
+                self.openDatagrams()
+            }
         }
     }
 
@@ -196,6 +210,7 @@ final class VideoReceiver {
             self.escalation = nil
             self.datagrams?.stop()
             self.datagrams = nil
+            self.stream?.delegate = nil
             self.stream?.cancel()
             self.stream = nil
             self.streamBytes.removeAll()
@@ -236,46 +251,24 @@ final class VideoReceiver {
     }
 
     private func openStream() {
-        guard let endpointPort = NWEndpoint.Port(rawValue: port) else {
+        let relay = target.isRelay
+        guard let link = target.makeLink(
+            route: .video,
+            port: port,
+            queue: queue,
+            serviceClass: .interactiveVideo,
+            connectionTimeout: 5,
+            keepalive: false,
+            maxReceiveLength: 64 * 1024
+        ) else {
             fail("invalid video port \(port)")
             return
         }
-
-        let tcp = NWProtocolTCP.Options()
-        tcp.noDelay = true
-        tcp.connectionTimeout = 5
-
-        let parameters = NWParameters(tls: nil, tcp: tcp)
-        parameters.serviceClass = .interactiveVideo
-
-        let connection = NWConnection(host: NWEndpoint.Host(host), port: endpointPort, using: parameters)
-        stream = connection
-        statistics.transport = .tcp
+        stream = link
+        link.delegate = self
+        statistics.transport = relay ? .relay : .tcp
         update(state: .connecting)
-        connection.stateUpdateHandler = { [weak self] state in
-            // Delivered on `queue`.
-            self?.handle(connectionState: state)
-        }
-        connection.start(queue: queue)
-    }
-
-    private func handle(connectionState connectionState_: NWConnection.State) {
-        switch connectionState_ {
-        case .ready:
-            update(state: .ready)
-            receiveStream()
-            // The phone also forces an IDR the moment a sink attaches; this is the belt to that
-            // brace, and it covers a TCP reconnect where the sink never went away.
-            requestKeyframe(force: true, reason: "tcp attached")
-        case .waiting:
-            update(state: .connecting)
-        case .failed(let error):
-            fail("video stream failed: \(error.localizedDescription)")
-        case .cancelled:
-            if state != .stopped { fail("video stream cancelled") }
-        default:
-            break
-        }
+        link.start()
     }
 
     private func fail(_ message: String) {
@@ -284,6 +277,7 @@ final class VideoReceiver {
         escalation = nil
         datagrams?.stop()
         datagrams = nil
+        stream?.delegate = nil
         stream?.cancel()
         stream = nil
         Log.video.error("\(message, privacy: .public)")
@@ -299,26 +293,6 @@ final class VideoReceiver {
     }
 
     // MARK: - Receiving
-
-    private func receiveStream() {
-        guard let connection = stream else { return }
-        connection.receive(minimumIncompleteLength: 1, maximumLength: 64 * 1024) {
-            [weak self] data, _, isComplete, error in
-            guard let self = self else { return }
-            if let data = data, !data.isEmpty {
-                self.handle(bytes: data)
-            }
-            if let error = error {
-                self.fail("video receive failed: \(error.localizedDescription)")
-                return
-            }
-            if isComplete {
-                self.fail("the phone closed the video stream")
-                return
-            }
-            self.receiveStream()
-        }
-    }
 
     private func handle(datagram: Data) {
         // Foreign datagrams (another app's broadcast, a scan) are dropped silently: anything with
@@ -490,6 +464,32 @@ final class VideoReceiver {
     private func deliver(_ body: @escaping (VideoReceiverDelegate) -> Void) {
         guard let delegate = self.delegate else { return }
         body(delegate)
+    }
+}
+
+// MARK: - Byte link
+
+/// The link reports on `queue`, the same serial queue the reassembler lives on.
+extension VideoReceiver: ByteLinkDelegate {
+
+    func link(_ link: ByteLink, didChange state: LinkState) {
+        switch state {
+        case .connecting:
+            update(state: .connecting)
+        case .ready:
+            update(state: .ready)
+            // The phone also forces an IDR the moment a sink attaches; this is the belt to that
+            // brace, and it covers a reconnect where the sink never went away.
+            requestKeyframe(force: true, reason: "stream attached")
+        case .closed:
+            fail("the phone closed the video stream")
+        case .failed(let reason):
+            fail("video stream failed: \(reason)")
+        }
+    }
+
+    func link(_ link: ByteLink, didReceive data: Data) {
+        handle(bytes: data)
     }
 }
 
