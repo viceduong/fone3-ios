@@ -54,7 +54,7 @@ final class TcpLink: ByteLink {
         port: UInt16,
         queue: DispatchQueue,
         serviceClass: NWParameters.ServiceClass,
-        connectionTimeout: TimeInterval,
+        connectionTimeout: Int,
         keepalive: Bool,
         maxReceiveLength: Int
     ) {
@@ -162,6 +162,7 @@ final class RelayLink: NSObject, ByteLink {
     private let url: URL
     private let queue: DispatchQueue
     private let pingInterval: TimeInterval
+    private let connectionTimeout: TimeInterval
 
     private var session: URLSession?
     private var task: URLSessionWebSocketTask?
@@ -175,6 +176,7 @@ final class RelayLink: NSObject, ByteLink {
         key: String,
         route: LinkRoute,
         queue: DispatchQueue,
+        connectionTimeout: Int,
         pingInterval: TimeInterval = 10
     ) {
         // Cloudflare's proxy only listens on 443, and an explicit :443 in the URL is noise.
@@ -183,11 +185,12 @@ final class RelayLink: NSObject, ByteLink {
         self.url = url
         self.queue = queue
         self.pingInterval = pingInterval
+        self.connectionTimeout = TimeInterval(connectionTimeout)
     }
 
     func start() {
         let configuration = URLSessionConfiguration.ephemeral
-        configuration.timeoutIntervalForRequest = 15
+        configuration.timeoutIntervalForRequest = connectionTimeout
         // No route to retry: a relay that refused the WebSocket has refused it.
         configuration.waitsForConnectivity = false
 
@@ -336,7 +339,7 @@ extension ServerTarget {
         port: UInt16,
         queue: DispatchQueue,
         serviceClass: NWParameters.ServiceClass,
-        connectionTimeout: TimeInterval,
+        connectionTimeout: Int,
         keepalive: Bool,
         maxReceiveLength: Int
     ) -> ByteLink? {
@@ -352,7 +355,8 @@ extension ServerTarget {
                 maxReceiveLength: maxReceiveLength
             )
         case .relay(let key):
-            return RelayLink(host: host, port: port, key: key, route: route, queue: queue)
+            return RelayLink(host: host, port: port, key: key, route: route, queue: queue,
+                             connectionTimeout: connectionTimeout)
         }
     }
 }
