@@ -253,14 +253,15 @@ struct ServerTarget: Equatable {
         }
     }
 
-    /// Accepts "10.0.0.5", " 10.0.0.5:27183 ", "10.0.0.5 27183" and, for a phone that is not on
-    /// this network, "fone.2031.lol/<key>" (port 443 unless one is given). IPv6 literals are not
-    /// supported: the port separator would be ambiguous and Android's advertiser is IPv4 anyway.
+    /// Accepts "10.0.0.5", " 10.0.0.5:27183 ", "10.0.0.5 27183", "fone.2031.lol" (the relay, with
+    /// the key baked into the build) and, for a build without a key, "fone.2031.lol/<key>" (port
+    /// 443 unless one is given). IPv6 literals are not supported: the port separator would be
+    /// ambiguous and Android's advertiser is IPv4 anyway.
     static func parse(_ text: String, defaultPort: UInt16 = Proto.controlPort) -> ServerTarget? {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
 
-        // "host/<key>": the relay's address form. The key is URL-safe base64 from the relay's
+        // "host/<key>": the explicit relay form. The key is URL-safe base64 from the relay's
         // key file, and anything else in that position is refused rather than escaped, so a
         // pasted URL or a trailing slash cannot become part of the path.
         if let slash = trimmed.lastIndex(of: "/") {
@@ -273,11 +274,25 @@ struct ServerTarget: Equatable {
         }
 
         guard let endpoint = parseHostPort(trimmed, defaultPort: defaultPort) else { return nil }
+        // The relay's own hostname is an address the user should have to type only once, by
+        // itself: if this build carries the key, "fone.2031.lol" is the relay, not a LAN phone.
+        if endpoint.host.lowercased() == RelayDefaults.host,
+           endpoint.port == defaultPort || endpoint.port == relayPort,
+           let key = RelayDefaults.key {
+            return ServerTarget(host: RelayDefaults.host, port: relayPort, kind: .relay(key: key))
+        }
         return ServerTarget(host: endpoint.host, port: endpoint.port)
     }
 
     /// The relay is reached over HTTPS, so its default port is the one Cloudflare answers on.
     private static let relayPort: UInt16 = 443
+
+    /// The implicit-key target the device list offers as one tap, or nil for a build that was
+    /// compiled without a key (a fork, or CI without the F3P_RELAY_KEY secret).
+    static var relayDefault: ServerTarget? {
+        guard let key = RelayDefaults.key else { return nil }
+        return ServerTarget(host: RelayDefaults.host, port: relayPort, kind: .relay(key: key))
+    }
 
     private static func parseHostPort(_ text: String, defaultPort: UInt16) -> (host: String, port: UInt16)? {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -297,10 +312,28 @@ struct ServerTarget: Equatable {
         return (String(hostPart), port)
     }
 
-    private static func isRelayKey(_ key: String) -> Bool {
+    fileprivate static func isRelayKey(_ key: String) -> Bool {
         guard key.count >= 16 else { return false }
         return key.allSatisfy { character in
             character.isASCII && (character.isLetter || character.isNumber || character == "-" || character == "_")
         }
+    }
+}
+
+/// The relay the phone is reachable through when it is not on the same Wi-Fi network.
+///
+/// The hostname is public and lives here; the key is not, because the build repo this app is
+/// compiled from is public. CI injects it into the built `Info.plist` as `Fone3RelayKey` from the
+/// `F3P_RELAY_KEY` secret, and a missing or malformed value simply means "no implicit relay" — the
+/// user can still type `fone.2031.lol/<key>`.
+enum RelayDefaults {
+    static let host = "fone.2031.lol"
+
+    static var key: String? {
+        guard let raw = Bundle.main.object(forInfoDictionaryKey: "Fone3RelayKey") as? String else {
+            return nil
+        }
+        let key = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return ServerTarget.isRelayKey(key) ? key : nil
     }
 }

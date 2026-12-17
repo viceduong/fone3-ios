@@ -68,6 +68,37 @@ final class MirrorViewController: UIViewController, ControlClientDelegate, Video
             case .sharp: return "Sharp — native, 8 Mbps"
             }
         }
+
+        private static let defaultsKey = "f0n3.preferredQuality"
+
+        static var saved: Quality {
+            guard let raw = UserDefaults.standard.object(forKey: defaultsKey) as? Int,
+                  let quality = Quality(rawValue: raw) else { return .balanced }
+            return quality
+        }
+
+        func save() {
+            UserDefaults.standard.set(rawValue, forKey: Self.defaultsKey)
+        }
+    }
+
+    /// How much of the stream telemetry to draw over the video. Tapping the readout cycles it.
+    private enum StatsMode: String, CaseIterable {
+        case full
+        case compact
+        case off
+
+        private static let defaultsKey = "f0n3.statsMode"
+
+        static var saved: StatsMode {
+            guard let raw = UserDefaults.standard.string(forKey: defaultsKey),
+                  let mode = StatsMode(rawValue: raw) else { return .full }
+            return mode
+        }
+
+        func save() {
+            UserDefaults.standard.set(rawValue, forKey: Self.defaultsKey)
+        }
     }
 
     private let target: ServerTarget
@@ -93,6 +124,10 @@ final class MirrorViewController: UIViewController, ControlClientDelegate, Video
     private var lastRetransmitRequests = 0
     /// The PIN the user typed for the attempt in flight; promoted to `pin` once authenticated.
     private var pendingPIN: String?
+    private var preferredQuality = Quality.saved
+    private var statsMode = StatsMode.saved
+    /// Latest telemetry, kept so the readout can be re-rendered when its mode changes.
+    private var lastStatsParts: [String] = []
     private var pin: String?
     private var isSessionEnded = false
     private var serverFrameCostMs: UInt16 = 0
@@ -103,6 +138,9 @@ final class MirrorViewController: UIViewController, ControlClientDelegate, Video
     private let surface = MirrorSurfaceView(frame: .zero)
     private let statusLabel = UILabel()
     private let statsLabel = UILabel()
+    private let connectingView = UIVisualEffectView(effect: UIBlurEffect(style: .systemThickMaterialDark))
+    private let connectingSpinner = UIActivityIndicatorView(style: .large)
+    private let connectingLabel = UILabel()
     private var keyButtons: [Proto.KeyCode: UIButton] = [:]
     private var keyboardButton: UIButton?
     /// What the phone last said it can deliver; nil until the first `CONFIG`.
@@ -140,6 +178,7 @@ final class MirrorViewController: UIViewController, ControlClientDelegate, Video
         configureTopBar()
         configureToolbar()
         configureStatusLabel()
+        configureConnectingOverlay()
         configureDecoder()
         observeAppLifecycle()
     }
@@ -181,7 +220,7 @@ final class MirrorViewController: UIViewController, ControlClientDelegate, Video
 
     private func startSession() {
         guard control == nil, !isSessionEnded else { return }
-        showStatus("Connecting to \(target.label)…", autoHide: false)
+        showConnecting("Connecting to \(target.label)…")
 
         let client = ControlClient(target: target)
         client.delegate = self
@@ -202,6 +241,9 @@ final class MirrorViewController: UIViewController, ControlClientDelegate, Video
 
         decoder.reset()
         surface.flushVideo()
+        // The next session fades its picture in again rather than flashing a stale frame.
+        surface.alpha = 0
+        if !connectingView.isHidden { hideConnecting() }
         statsTimer?.invalidate()
         statsTimer = nil
         lastSample = nil
@@ -281,10 +323,11 @@ final class MirrorViewController: UIViewController, ControlClientDelegate, Video
     func controlClient(_ client: ControlClient, didChange state: ControlClient.State) {
         switch state {
         case .connecting, .handshaking:
-            showStatus("Connecting to \(target.label)…", autoHide: false)
+            showConnecting("Connecting to \(target.label)…")
         case .authenticating:
-            showStatus("Pairing…", autoHide: false)
+            showConnecting("Pairing…")
         case .streaming:
+            hideConnecting()
             hideStatus()
             if let pin = pendingPIN { self.pin = pin }
             startReceiverIfNeeded(signalling: client)
@@ -420,7 +463,7 @@ final class MirrorViewController: UIViewController, ControlClientDelegate, Video
 
     private func startStatsTimer() {
         guard statsTimer == nil else { return }
-        statsLabel.isHidden = false
+        statsLabel.isHidden = statsMode == .off
         let timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
             self?.refreshStats()
         }
@@ -458,6 +501,8 @@ final class MirrorViewController: UIViewController, ControlClientDelegate, Video
             control?.sendBitrate(kbps: UInt32(rate))
         }
 
+        // The first three entries are the compact readout: transport, frame rate, throughput.
+        // Everything after them is diagnostic detail that only earns screen space when asked for.
         var parts: [String] = []
         if let transport = snapshot.transport {
             parts.append(transport.rawValue.uppercased())
@@ -478,7 +523,23 @@ final class MirrorViewController: UIViewController, ControlClientDelegate, Video
             // Healed-out-of-requested: how often a NACK actually saved the frame an IDR would have cost.
             parts.append("nack \(snapshot.recoveredAccessUnits)/\(snapshot.retransmitRequests)")
         }
-        statsLabel.text = parts.joined(separator: "  ·  ")
+        lastStatsParts = parts
+        renderStats()
+    }
+
+    /// Draws `lastStatsParts` according to the current mode.
+    private func renderStats() {
+        switch statsMode {
+        case .off:
+            statsLabel.isHidden = true
+        case .compact:
+            statsLabel.text = " " + lastStatsParts.prefix(3).joined(separator: " · ") + " "
+        case .full:
+            statsLabel.text = " " + lastStatsParts.joined(separator: "  ·  ") + " "
+        }
+        if statsMode != .off, statsTimer != nil, !lastStatsParts.isEmpty {
+            statsLabel.isHidden = false
+        }
     }
 
     // MARK: - UI construction
@@ -519,6 +580,12 @@ final class MirrorViewController: UIViewController, ControlClientDelegate, Video
         statsLabel.layer.masksToBounds = true
         statsLabel.text = " waiting for video … "
         statsLabel.isHidden = true
+        // The full readout is longer than an iPhone's width: shrink instead of truncating.
+        statsLabel.adjustsFontSizeToFitWidth = true
+        statsLabel.minimumScaleFactor = 0.7
+        // The readout is the only telemetry control: tapping it cycles full → compact → off.
+        statsLabel.isUserInteractionEnabled = true
+        statsLabel.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(tapStats)))
         view.addSubview(statsLabel)
 
         NSLayoutConstraint.activate([
@@ -645,6 +712,65 @@ final class MirrorViewController: UIViewController, ControlClientDelegate, Video
         ])
     }
 
+    /// Full-screen blur shown while the session is being established, so the user sees a spinner
+    /// rather than a black rectangle with a line of text on it. Hidden the instant video starts.
+    private func configureConnectingOverlay() {
+        connectingView.translatesAutoresizingMaskIntoConstraints = false
+        connectingView.isHidden = true
+
+        connectingSpinner.translatesAutoresizingMaskIntoConstraints = false
+        connectingSpinner.color = .white
+        connectingSpinner.hidesWhenStopped = true
+
+        connectingLabel.translatesAutoresizingMaskIntoConstraints = false
+        connectingLabel.font = .systemFont(ofSize: 16, weight: .medium)
+        connectingLabel.textColor = .white
+        connectingLabel.textAlignment = .center
+        connectingLabel.numberOfLines = 2
+
+        let stack = UIStackView(arrangedSubviews: [connectingSpinner, connectingLabel])
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        stack.axis = .vertical
+        stack.alignment = .center
+        stack.spacing = 14
+
+        connectingView.contentView.addSubview(stack)
+        view.addSubview(connectingView)
+        // Warnings (no input path, clipboard result) must stay legible over the blur.
+        view.bringSubviewToFront(statusLabel)
+
+        NSLayoutConstraint.activate([
+            connectingView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            connectingView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            connectingView.topAnchor.constraint(equalTo: view.topAnchor),
+            connectingView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            stack.centerXAnchor.constraint(equalTo: connectingView.contentView.centerXAnchor),
+            stack.centerYAnchor.constraint(equalTo: connectingView.contentView.centerYAnchor),
+            stack.leadingAnchor.constraint(greaterThanOrEqualTo: connectingView.contentView.leadingAnchor, constant: 24),
+            stack.trailingAnchor.constraint(lessThanOrEqualTo: connectingView.contentView.trailingAnchor, constant: -24),
+        ])
+    }
+
+    private func showConnecting(_ message: String) {
+        connectingLabel.text = message
+        connectingView.isHidden = false
+        connectingSpinner.startAnimating()
+        hideStatus()
+        surface.alpha = 0
+    }
+
+    private func hideConnecting() {
+        guard !connectingView.isHidden else { return }
+        connectingSpinner.stopAnimating()
+        UIView.animate(withDuration: 0.2, animations: { [weak self] in
+            self?.connectingView.alpha = 0
+            self?.surface.alpha = 1
+        }, completion: { [weak self] _ in
+            self?.connectingView.isHidden = true
+            self?.connectingView.alpha = 1
+        })
+    }
+
     /// Icons are the primary affordance, but every button also carries a text fallback: an
     /// unknown SF Symbol yields `nil` and would otherwise leave an invisible, un-tappable gap.
     private func makeIconButton(symbol: String, title: String, action: Selector) -> UIButton {
@@ -744,10 +870,21 @@ final class MirrorViewController: UIViewController, ControlClientDelegate, Video
         disconnect()
     }
 
+    @objc private func tapStats() {
+        let modes = StatsMode.allCases
+        let index = modes.firstIndex(of: statsMode) ?? 0
+        statsMode = modes[(index + 1) % modes.count]
+        statsMode.save()
+        renderStats()
+        // Not a touch on the phone, but a tap on the readout is still feedback-worthy.
+        UISelectionFeedbackGenerator().selectionChanged()
+    }
+
     @objc private func tapMenu(_ sender: UIButton) {
         let sheet = UIAlertController(title: displayName, message: target.label, preferredStyle: .actionSheet)
         for quality in Quality.allCases {
-            sheet.addAction(UIAlertAction(title: "Quality: \(quality.title)", style: .default) { [weak self] _ in
+            let mark = quality == preferredQuality ? " ✓" : ""
+            sheet.addAction(UIAlertAction(title: "Quality: \(quality.title)\(mark)", style: .default) { [weak self] _ in
                 self?.applyQuality(quality)
             })
         }
@@ -769,6 +906,14 @@ final class MirrorViewController: UIViewController, ControlClientDelegate, Video
             self?.control?.sendClipboard(text)
             self?.showStatus("Sent \(text.count) characters to the phone", autoHide: true)
         })
+        // Volume and wake live on the phone, not on the iOS volume rocker, so they live here.
+        for code in [Proto.KeyCode.volumeUp, .volumeDown, .wake] {
+            let action = UIAlertAction(title: Self.label(for: code), style: .default) { [weak self] _ in
+                self?.control?.sendKey(code)
+            }
+            action.isEnabled = capabilities?.supports(code) ?? true
+            sheet.addAction(action)
+        }
         let immersive = UIAlertAction(title: "Toggle immersive mode", style: .default) { [weak self] _ in
             self?.control?.sendKey(.immersive)
         }
@@ -792,6 +937,8 @@ final class MirrorViewController: UIViewController, ControlClientDelegate, Video
     }
 
     private func applyQuality(_ quality: Quality) {
+        preferredQuality = quality
+        quality.save()
         control?.sendSettings(
             maxWidth: quality.longEdge,
             maxHeight: quality.longEdge,

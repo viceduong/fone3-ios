@@ -11,6 +11,9 @@ final class DeviceListViewController: UIViewController, UITableViewDataSource, U
     }
 
     private enum ManualRow {
+        /// The relay this build was compiled with, offered in one tap so remote access never
+        /// depends on remembering a key.
+        case remote(ServerTarget)
         /// The address used last, offered again in one tap.
         case last(ServerTarget)
         /// The prompt for a new address.
@@ -24,8 +27,12 @@ final class DeviceListViewController: UIViewController, UITableViewDataSource, U
 
     private var manualRows: [ManualRow] {
         var rows: [ManualRow] = []
+        let remote = ServerTarget.relayDefault
+        if let remote { rows.append(.remote(remote)) }
         if let text = UserDefaults.standard.string(forKey: Self.lastTargetKey),
-           let target = ServerTarget.parse(text) {
+           let target = ServerTarget.parse(text),
+           // The relay row already covers this exact destination; a second identical row is noise.
+           target != remote {
             rows.append(.last(target))
         }
         rows.append(.enter)
@@ -102,12 +109,12 @@ final class DeviceListViewController: UIViewController, UITableViewDataSource, U
     private func promptForAddress() {
         let alert = UIAlertController(
             title: "Connect to address",
-            message: "Enter the Android phone's IP address, optionally with a port, or the relay"
-                + " address as host/key.",
+            message: "Enter the Android phone's IP address, optionally with a port, or"
+                + " \(RelayDefaults.host) to reach it from anywhere.",
             preferredStyle: .alert
         )
         alert.addTextField { field in
-            field.placeholder = "192.168.1.24:27183  or  fone.2031.lol/<key>"
+            field.placeholder = "\(RelayDefaults.host)  or  192.168.1.24:27183"
             field.keyboardType = .numbersAndPunctuation
             field.autocapitalizationType = .none
             field.autocorrectionType = .no
@@ -130,7 +137,7 @@ final class DeviceListViewController: UIViewController, UITableViewDataSource, U
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         let message = trimmed.isEmpty
             ? "Nothing was entered. Use something like 192.168.1.24 or 192.168.1.24:27183."
-            : "“\(trimmed)” is not an address. Use host, host:port, \"host port\" or host/key for the relay."
+            : "“\(trimmed)” is not an address. Use host, host:port or \"host port\"."
         let alert = UIAlertController(title: "Cannot read that address", message: message, preferredStyle: .alert)
         alert.addAction(UIAlertAction(title: "OK", style: .default))
         present(alert, animated: true)
@@ -185,9 +192,8 @@ final class DeviceListViewController: UIViewController, UITableViewDataSource, U
         guard Section(rawValue: section) == .discovered else { return nil }
         return "Both phones must be on the same Wi-Fi network. The Android app shows a 6-digit PIN "
             + "when you connect; nothing is sent off the network."
-            + "\n\nFor a phone on another network, enter the relay address "
-            + "(for example fone.2031.lol/<key>) under Address. Traffic then goes through the "
-            + "relay, not directly to the phone."
+            + "\n\nFor a phone on another network, use \"\(RelayDefaults.host)\" under Address. "
+            + "Traffic then goes through the relay instead of directly to the phone."
     }
 
     func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
@@ -204,6 +210,8 @@ final class DeviceListViewController: UIViewController, UITableViewDataSource, U
         cell.detailTextLabel?.text = nil
         cell.textLabel?.numberOfLines = 1
         cell.textLabel?.textColor = .label
+        // Every branch that does not want an icon clears it: reused cells keep the old one.
+        cell.imageView?.image = nil
 
         switch Section(rawValue: indexPath.section) {
         case .discovered where devices.isEmpty:
@@ -212,23 +220,33 @@ final class DeviceListViewController: UIViewController, UITableViewDataSource, U
             cell.textLabel?.numberOfLines = 0
             cell.accessoryType = .none
             cell.selectionStyle = .none
+            cell.accessoryView = nil
 
         case .discovered:
             let device = devices[indexPath.row]
             cell.textLabel?.text = device.name
             cell.detailTextLabel?.text = device.endpointLabel
+            cell.imageView?.image = Self.rowIcon("iphone", tint: .systemBlue)
             cell.accessoryType = .disclosureIndicator
+            cell.accessoryView = nil
             cell.selectionStyle = .default
 
         case .manual:
+            cell.accessoryView = nil
             switch manualRows[indexPath.row] {
+            case .remote(let target):
+                cell.textLabel?.text = target.host
+                cell.detailTextLabel?.text = "Remote · from anywhere"
+                cell.imageView?.image = Self.rowIcon("globe", tint: .systemGreen)
             case .last(let target):
                 cell.textLabel?.text = target.label
                 cell.textLabel?.textColor = .label
                 cell.detailTextLabel?.text = "Last address"
+                cell.imageView?.image = Self.rowIcon(target.isRelay ? "globe" : "wifi", tint: .systemGray)
             case .enter:
                 cell.textLabel?.text = "Enter address…"
                 cell.textLabel?.textColor = .link
+                cell.imageView?.image = Self.rowIcon("keyboard", tint: .systemGray)
             }
             cell.accessoryType = .disclosureIndicator
             cell.selectionStyle = .default
@@ -237,6 +255,13 @@ final class DeviceListViewController: UIViewController, UITableViewDataSource, U
             break
         }
         return cell
+    }
+
+    /// A fixed-size row icon. `UIImage(systemName:)` returns a symbol with no intrinsic point
+    /// size on some iOS versions, which lets a table row squash it to a sliver.
+    private static func rowIcon(_ symbol: String, tint: UIColor) -> UIImage? {
+        UIImage(systemName: symbol, withConfiguration: UIImage.SymbolConfiguration(pointSize: 17, weight: .regular))?
+            .withTintColor(tint, renderingMode: .alwaysOriginal)
     }
 
     // MARK: - UITableViewDelegate
@@ -252,6 +277,10 @@ final class DeviceListViewController: UIViewController, UITableViewDataSource, U
             openMirror(target: ServerTarget(host: device.host, port: device.port), name: device.name)
         case .manual:
             switch manualRows[indexPath.row] {
+            case .remote(let target):
+                // The relay's own address is not a useful session title; the relay is the phone
+                // behind it, discovered at handshake.
+                openMirror(target: target, name: "Remote phone")
             case .last(let target):
                 openMirror(target: target, name: target.host)
             case .enter:

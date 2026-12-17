@@ -331,9 +331,11 @@ enum LinkRoute: String {
 extension ServerTarget {
     /// Builds the link to one of the phone's ports.
     ///
-    /// A direct target dials the phone on `port`. A relay target ignores `host`, `port` and the
-    /// caller's socket tuning: the relay already knows the phone's LAN address, and the tunnel's
-    /// own TLS connection is what the WebSocket runs inside.
+    /// A direct target dials the phone on `port` — the control port for the control link, the
+    /// port the phone advertised for video. A relay target ignores that phone port entirely and
+    /// dials the relay on the port the address named (443 unless one was given): the relay knows
+    /// which of the phone's ports a route belongs to, and the phone's own video port is not
+    /// reachable from outside. Only the route tells the relay what to bridge.
     func makeLink(
         route: LinkRoute,
         port: UInt16,
@@ -355,7 +357,9 @@ extension ServerTarget {
                 maxReceiveLength: maxReceiveLength
             )
         case .relay(let key):
-            return RelayLink(host: host, port: port, key: key, route: route, queue: queue,
+            // `self.port` is the relay's port from the parsed address, which is the only one the
+            // tunnel listens on; the phone's port the caller passed means nothing out here.
+            return RelayLink(host: host, port: self.port, key: key, route: route, queue: queue,
                              connectionTimeout: connectionTimeout)
         }
     }

@@ -97,6 +97,27 @@ jobs:
           echo "built $bundle $version ($build) iOS>=$floor"
           test "$floor" = "15.0" || { echo "::error::MinimumOSVersion is $floor, expected 15.0"; exit 1; }
 
+      # The relay key is deliberately not in the sources: this build repo is public, and the key
+      # is the only thing between the Cloudflare tunnel and the phone's video port. It arrives from
+      # the F3P_RELAY_KEY secret and lands in the built Info.plist, which is where the app looks
+      # for it to turn a bare "fone.2031.lol" into a relay target. An empty secret is not a build
+      # failure (a fork has none): the app then asks for the explicit host/key form instead.
+      - name: Bake in the relay key
+        working-directory: ios
+        env:
+          F3P_RELAY_KEY: ${{ secrets.F3P_RELAY_KEY }}
+        run: |
+          plist="build/Build/Products/Release-iphoneos/Fone3.app/Info.plist"
+          key="$(printf '%s' "$F3P_RELAY_KEY" | tr -d '[:space:]')"
+          if [ -z "$key" ]; then
+            echo "::warning::F3P_RELAY_KEY is empty; building without the implicit relay key"
+            exit 0
+          fi
+          /usr/libexec/PlistBuddy -c "Delete :Fone3RelayKey" "$plist" >/dev/null 2>&1 || true
+          /usr/libexec/PlistBuddy -c "Add :Fone3RelayKey string $key" "$plist"
+          # Length only: the value itself must not reach a public build log.
+          echo "relay key baked in ($(printf '%s' "$key" | wc -c | tr -d ' ') chars)"
+
       - name: Package unsigned .ipa
         working-directory: ios
         run: |
